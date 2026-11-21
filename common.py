@@ -16,6 +16,21 @@ load_dotenv(BASE / ".env")
 IST = ZoneInfo("Asia/Kolkata")
 
 
+def _salary_hint(title, notes=""):
+    """Return a formatted salary hint string from job title + notes, or 'Not specified'."""
+    text = (title or "") + " " + (notes or "")
+    if not text.strip():
+        return "Not specified"
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:[-\u2013]\s*\d+(?:\.\d+)?)?\s*(?:lpa|l\.p\.a|lakhs?/yr|lac)", text, re.I)
+    if m:
+        return f"~{m.group(1)} LPA"
+    m = re.search(r"(?:inr|\u20b9|rs\.?)\s*(\d[\d,]*)", text, re.I)
+    if m:
+        v = round(float(m.group(1).replace(",", "")) / 100000, 1)
+        return f"~{v} LPA"
+    return "Not specified"
+
+
 def env(key, default=""):
     return (os.environ.get(key) or default).strip()
 
@@ -615,6 +630,68 @@ def build_excel():
     ws.add_data_validation(dv)
     dv.add(f"M2:M{max(ws.max_row, 2) + 500}")
     widths(ws, [24, 44, 24, 60, 16, 20, 36, 20, 12, 46, 22, 22, 14, 30])
+
+    # ---------------- Job Links Tracker
+    ws = wb.create_sheet("Job Links Tracker")
+    ws.append(["Company", "Role", "Location", "Work Mode (Remote/Hybrid/Onsite)",
+               "Job Link", "Link Status (CRC)", "ATS Source", "Found (IST)", "Posted Date",
+               "Fit", "Compensation / Salary Hint",
+               "LinkedIn: Alumni", "LinkedIn: Recruiters",
+               "Applied?", "Job ID"])
+    jlt_rows = c.execute(
+        "SELECT company, title, location, url, url_status, fit, source, found_at, posted_at, "
+        "alumni_link, recruiter_link, applied, job_id, notes FROM jobs "
+        "ORDER BY CASE WHEN fit LIKE 'Strong%' THEN 0 ELSE 1 END, found_at DESC"
+    ).fetchall()
+    for r in jlt_rows:
+        loc = r["location"] or ""
+        loc_lower = loc.lower()
+        if any(x in loc_lower for x in ("remote", "work from home", "wfh", "anywhere")):
+            wmode = "Remote"
+        elif "hybrid" in loc_lower:
+            wmode = "Hybrid"
+        else:
+            wmode = "Onsite"
+        salary = _salary_hint(r["title"], r["notes"])
+        ws.append([
+            _safe(r["company"]),
+            _safe(r["title"]),
+            loc,
+            wmode,
+            r["url"],
+            r["url_status"],
+            r["source"],
+            _fmt(r["found_at"]),
+            r["posted_at"] or "",
+            r["fit"],
+            salary,
+            r["alumni_link"],
+            r["recruiter_link"],
+            r["applied"] or "",
+            r["job_id"],
+        ])
+    style_header(ws)
+    # Job Link column (index 4) — clickable
+    for row in ws.iter_rows(min_row=2):
+        url_cell = row[4]
+        if isinstance(url_cell.value, str) and url_cell.value.startswith("http"):
+            url_cell.hyperlink = url_cell.value
+            url_cell.font = link_font
+        al_cell = row[11]
+        if isinstance(al_cell.value, str) and al_cell.value.startswith("http"):
+            al_cell.hyperlink = al_cell.value
+            al_cell.value = "NIT DGP alumni"
+            al_cell.font = link_font
+        rr_cell = row[12]
+        if isinstance(rr_cell.value, str) and rr_cell.value.startswith("http"):
+            rr_cell.hyperlink = rr_cell.value
+            rr_cell.value = "Recruiters"
+            rr_cell.font = link_font
+    wrap_all(ws)
+    row_height(ws)
+    ws.freeze_panes = "B2"
+    ws.auto_filter.ref = ws.dimensions
+    widths(ws, [24, 44, 24, 18, 60, 18, 18, 20, 12, 20, 18, 22, 22, 14, 36])
 
     # ---------------- Audit log
     ws = wb.create_sheet("Audit Log")

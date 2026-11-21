@@ -26,7 +26,9 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (personal job-watch script)"}
 JOBSUIT_URL = "https://dashboard.jobsuit.ai/joblist"  # open this to log applied jobs manually
 
 TECH = re.compile(r"\b(software|sde|swe|developer|engineer(ing)?|backend|back-end|full[ -]?stack|front[ -]?end|"
-                  r"devops|sre|machine learning|ml|ai|member of technical staff|mts)\b", re.I)
+                  r"devops|sre|machine learning|ml|ai|member of technical staff|mts|amts|asde|"
+                  r"application engineer|associate engineer|associate developer|graduate engineer|"
+                  r"graduate developer|programmer|technology analyst|systems engineer|platform engineer)\b", re.I)
 NON_TECH = re.compile(r"\b(sales|solutions?|support|customer|mechanical|electrical|civil|manufacturing|hardware|"
                       r"field|recruiter|marketing|finance|legal|account|technician)\b", re.I)
 SENIOR = re.compile(r"\b(senior|sr\.?|staff|principal|lead|manager|director|architect|head|vp|distinguished|"
@@ -34,10 +36,12 @@ SENIOR = re.compile(r"\b(senior|sr\.?|staff|principal|lead|manager|director|arch
 STRONG = re.compile(r"\b(sde[ -]?(1|i)|software (development )?engineer[ -]?(1|i)|engineer[ -]?(1|i)|"
                     r"new[ -]grad(uate)?|graduate|entry[ -]level|fresher|junior|associate|trainee|"
                     r"early career|campus|university|apprentice|"
+                    r"amts|asde|application engineer|associate (software )?engineer|graduate engineer|"
                     r"2026\s*(batch|passout|pass.?out|graduate)?|2025\s*(batch|passout)?|2027\s*(batch|passout)?)\b", re.I)
 INTERN = re.compile(r"\b(intern|internship)\b", re.I)
 INDIA = ["india", "bengaluru", "bangalore", "hyderabad", "pune", "chennai", "mumbai", "gurgaon", "gurugram",
-         "noida", "delhi", "kolkata", "ahmedabad", "kochi", "coimbatore", "jaipur", "indore"]
+         "noida", "delhi", "kolkata", "ahmedabad", "kochi", "coimbatore", "jaipur", "indore",
+         "remote", "work from home", "wfh", "anywhere", "pan india", "pan-india"]
 INDIA += [x.strip().lower() for x in C.env("EXTRA_LOCATIONS").split(",") if x.strip()]
 
 
@@ -59,7 +63,7 @@ def salary_lpa(text):
     return None
 
 
-
+def classify_job(title):
     """Returns fit label, or None if not relevant for a fresher software role."""
     if not TECH.search(title) or NON_TECH.search(title):
         return None
@@ -75,6 +79,15 @@ def salary_lpa(text):
 def in_india(loc):
     loc = (loc or "").lower()
     return any(k in loc for k in INDIA)
+
+
+def work_mode(loc):
+    loc = (loc or "").lower()
+    if any(x in loc for x in ("remote", "work from home", "wfh", "anywhere")):
+        return "Remote"
+    if "hybrid" in loc:
+        return "Hybrid"
+    return "Onsite"
 
 
 # ------------------------------------------------------------------ job-board APIs
