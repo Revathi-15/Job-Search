@@ -16,6 +16,15 @@ load_dotenv(BASE / ".env")
 IST = ZoneInfo("Asia/Kolkata")
 
 
+def _work_mode(loc):
+    loc = (loc or "").lower()
+    if any(x in loc for x in ("remote", "work from home", "wfh", "anywhere")):
+        return "Remote"
+    if "hybrid" in loc:
+        return "Hybrid"
+    return "Onsite"
+
+
 def _salary_hint(title, notes=""):
     """Return a formatted salary hint string from job title + notes, or 'Not specified'."""
     text = (title or "") + " " + (notes or "")
@@ -707,6 +716,285 @@ def build_excel():
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
     widths(ws, [22, 22, 40, 80, 60])
+
+    # ---------------- All Tracking (master consolidated sheet)
+    ws_at = wb.create_sheet("All Tracking")
+
+    # Styles for this sheet
+    section_fill = PatternFill("solid", fgColor="BDD7EE")
+    title_fill = PatternFill("solid", fgColor="1F4E78")
+    action_fill = PatternFill("solid", fgColor="FFF2CC")  # yellow for action-needed rows
+
+    def _at_section_header(label):
+        """Append a big section-label row (light blue, bold size 13)."""
+        ws_at.append([label])
+        r = ws_at.max_row
+        cell = ws_at.cell(r, 1)
+        cell.fill = section_fill
+        cell.font = Font(bold=True, size=13)
+        cell.alignment = Alignment(vertical="center", wrap_text=False)
+        ws_at.row_dimensions[r].height = 25
+
+    def _at_col_header(cols):
+        """Append a column-header row (dark blue, white bold font)."""
+        ws_at.append(cols)
+        r = ws_at.max_row
+        for cell in ws_at[r]:
+            if cell.value is not None:
+                cell.fill = head_fill
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+    def _at_blank(n=2):
+        for _ in range(n):
+            ws_at.append([])
+
+    def _at_data_row(values, fill=None, links=None):
+        """Append a data row with optional fill and hyperlinks.
+        links = list of (col_idx_0based, url, label) tuples
+        """
+        ws_at.append(values)
+        r = ws_at.max_row
+        ws_at.row_dimensions[r].height = 40
+        if fill:
+            for cell in ws_at[r]:
+                cell.fill = fill
+        for cell in ws_at[r]:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+        if links:
+            for ci, url, label in links:
+                if url and isinstance(url, str) and url.startswith("http"):
+                    c2 = ws_at.cell(r, ci + 1)
+                    c2.hyperlink = url
+                    c2.value = label
+                    c2.font = link_font
+
+    # --- Row 1: title bar (merged across 15 columns)
+    ts_now = now().strftime("%Y-%m-%d %H:%M:%S")
+    ws_at.append([f"ALL TRACKING — Job_Outreach_Tracker — Last updated: {ts_now}"])
+    title_cell = ws_at.cell(1, 1)
+    title_cell.font = Font(bold=True, size=14, color="FFFFFF")
+    title_cell.fill = title_fill
+    title_cell.alignment = Alignment(vertical="center", wrap_text=False)
+    ws_at.merge_cells("A1:O1")
+    ws_at.row_dimensions[1].height = 30
+    ws_at.freeze_panes = "A2"
+
+    # =========================================================
+    # SECTION 1: SUMMARY
+    # =========================================================
+    _at_blank(1)
+    _at_section_header("SUMMARY")
+    _at_col_header(["Metric", "Value"])
+    sent_total_at = q("SELECT COUNT(*) FROM contacts WHERE sent_at IS NOT NULL")
+    replied_at = q("SELECT COUNT(*) FROM contacts WHERE replied=1")
+    today_at = now().strftime("%Y-%m-%d")
+    summary_metrics = [
+        ("Last updated (IST)", now().strftime("%Y-%m-%d %H:%M:%S")),
+        ("Unique contacts loaded", q("SELECT COUNT(*) FROM contacts")),
+        ("Mails sent (first mail)", sent_total_at),
+        ("Mails sent today (incl. follow-ups)",
+         q("SELECT COUNT(*) FROM contacts WHERE substr(sent_at,1,10)=?", today_at)
+         + q("SELECT COUNT(*) FROM contacts WHERE substr(followup_at,1,10)=?", today_at)),
+        ("Still pending (not mailed yet)", q("SELECT COUNT(*) FROM contacts WHERE status='pending'")),
+        ("Follow-ups sent", q("SELECT COUNT(*) FROM contacts WHERE followup_at IS NOT NULL")),
+        ("Replies received", replied_at),
+        ("Reply rate", f"{(100 * replied_at / sent_total_at):.1f}%" if sent_total_at else "-"),
+        ("Bounced (server rejected)", q("SELECT COUNT(*) FROM contacts WHERE status='bounced'")),
+        ("Invalid (person left / defunct)", q("SELECT COUNT(*) FROM contacts WHERE status='invalid'")),
+        ("Failed", q("SELECT COUNT(*) FROM contacts WHERE status='failed'")),
+        ("Uncertain (check Gmail Sent)", q("SELECT COUNT(*) FROM contacts WHERE status='uncertain'")),
+        ("Skipped (personal / no-reply)", q("SELECT COUNT(*) FROM contacts WHERE status='skipped'")),
+        ("Fresher jobs tracked", q("SELECT COUNT(*) FROM jobs")),
+        ("Jobs not yet applied", q("SELECT COUNT(*) FROM jobs WHERE (applied IS NULL OR applied='')")),
+    ]
+    for metric, value in summary_metrics:
+        ws_at.append([metric, value])
+        r = ws_at.max_row
+        ws_at.cell(r, 1).font = Font(bold=True)
+        ws_at.row_dimensions[r].height = 20
+
+    # =========================================================
+    # SECTION 2: REPLIES NEEDING YOUR ACTION
+    # =========================================================
+    _at_blank()
+    _at_section_header("REPLIES NEEDING YOUR ACTION")
+    _at_col_header(["Company", "Email", "Reply Type", "Received (IST)", "What They Wrote"])
+    action_rows = c.execute(
+        "SELECT company, email, reply_type, reply_at, reply_snippet FROM contacts "
+        "WHERE replied=1 AND reply_type IN ('Positive - action needed','Reply - please read') "
+        "ORDER BY reply_at DESC"
+    ).fetchall()
+    for r in action_rows:
+        _at_data_row([_safe(r[0]), r[1], r[2], _fmt(r[3]), _safe(r[4])], fill=green)
+    if not action_rows:
+        ws_at.append(["(none yet)"])
+        ws_at.row_dimensions[ws_at.max_row].height = 20
+
+    # =========================================================
+    # SECTION 3: JOBS TO APPLY (not yet applied, working links)
+    # =========================================================
+    _at_blank()
+    _at_section_header("JOBS TO APPLY — OPEN THESE FIRST")
+    jobs_apply_header_row = ws_at.max_row + 1
+    _at_col_header(["Company", "Role", "Location", "Work Mode", "Apply Link", "Fit", "Compensation", "Job ID"])
+    jobs_to_apply = c.execute(
+        "SELECT company, title, location, url, url_status, fit, job_id, notes FROM jobs "
+        "WHERE (applied IS NULL OR applied='') "
+        "AND url_status NOT LIKE 'Closed%' AND url_status NOT LIKE 'BROKEN%' "
+        "ORDER BY CASE WHEN fit LIKE 'Strong%' THEN 0 ELSE 1 END, found_at DESC LIMIT 50"
+    ).fetchall()
+    for r in jobs_to_apply:
+        wmode = _work_mode(r["location"])
+        salary = _salary_hint(r["title"], r["notes"])
+        row_fill = green if "Strong" in (r["fit"] or "") else None
+        url_val = r["url"]
+        _at_data_row(
+            [_safe(r["company"]), _safe(r["title"]), r["location"], wmode, url_val, r["fit"], salary, r["job_id"]],
+            fill=row_fill,
+            links=[(4, url_val, url_val)] if url_val else None,
+        )
+    if not jobs_to_apply:
+        ws_at.append(["(none yet — run: python outreach.py jobs)"])
+        ws_at.row_dimensions[ws_at.max_row].height = 20
+    # Set auto_filter on the Jobs to Apply column-header row
+    ws_at.auto_filter.ref = (
+        f"A{jobs_apply_header_row}:H{ws_at.max_row}"
+    )
+
+    # =========================================================
+    # SECTION 4: ALL JOBS FOUND — JOB LINKS TRACKER
+    # =========================================================
+    _at_blank()
+    _at_section_header("ALL JOBS FOUND — JOB LINKS TRACKER")
+    _at_col_header(["Company", "Role", "Location", "Work Mode", "Job Link", "Link Status (CRC)",
+                    "ATS Source", "Found (IST)", "Posted", "Fit", "Compensation",
+                    "Alumni", "Recruiters", "Applied?", "Job ID"])
+    all_jobs = c.execute(
+        "SELECT company, title, location, url, url_status, fit, source, found_at, posted_at, "
+        "alumni_link, recruiter_link, applied, job_id, notes FROM jobs "
+        "ORDER BY CASE WHEN fit LIKE 'Strong%' THEN 0 ELSE 1 END, found_at DESC"
+    ).fetchall()
+    for r in all_jobs:
+        wmode = _work_mode(r["location"])
+        salary = _salary_hint(r["title"], r["notes"])
+        row_fill = green if "Strong" in (r["fit"] or "") else None
+        url_val = r["url"]
+        al_val = r["alumni_link"]
+        rr_val = r["recruiter_link"]
+        _at_data_row(
+            [_safe(r["company"]), _safe(r["title"]), r["location"], wmode,
+             url_val, r["url_status"], r["source"], _fmt(r["found_at"]),
+             r["posted_at"] or "", r["fit"], salary,
+             al_val, rr_val, r["applied"] or "", r["job_id"]],
+            fill=row_fill,
+            links=(
+                ([(4, url_val, url_val)] if url_val and url_val.startswith("http") else []) +
+                ([(11, al_val, "NIT DGP alumni")] if al_val and al_val.startswith("http") else []) +
+                ([(12, rr_val, "Recruiters")] if rr_val and rr_val.startswith("http") else [])
+            ),
+        )
+    if not all_jobs:
+        ws_at.append(["(none yet — run: python outreach.py jobs)"])
+        ws_at.row_dimensions[ws_at.max_row].height = 20
+
+    # =========================================================
+    # SECTION 5: JOBS APPLIED
+    # =========================================================
+    _at_blank()
+    _at_section_header("JOBS APPLIED")
+    _at_col_header(["Applied (IST)", "Company", "Role", "Location", "Job Link",
+                    "Job ID", "ATS Source", "Fit", "Link Status", "Notes", "Status"])
+    applied_jobs = c.execute(
+        "SELECT * FROM jobs WHERE applied IS NOT NULL AND applied != '' ORDER BY applied DESC"
+    ).fetchall()
+    for r in applied_jobs:
+        applied_ts = (_fmt(r["applied"])
+                      if r["applied"] not in ("Yes", "No", "Referral asked", "Skip")
+                      else _fmt(r["found_at"]))
+        url_val = r["url"]
+        _at_data_row(
+            [applied_ts, _safe(r["company"]), _safe(r["title"]), r["location"],
+             url_val, r["job_id"], r["source"], r["fit"],
+             r["url_status"], r["notes"], r["applied"]],
+            fill=green,
+            links=[(4, url_val, url_val)] if url_val and url_val.startswith("http") else None,
+        )
+    if not applied_jobs:
+        ws_at.append(["(none yet)"])
+        ws_at.row_dimensions[ws_at.max_row].height = 20
+
+    # =========================================================
+    # SECTION 6: CONTACTS & MAILS
+    # =========================================================
+    _at_blank()
+    _at_section_header("CONTACTS & MAILS")
+    contacts_header_row = ws_at.max_row + 1
+    _at_col_header(["Company", "Email", "Name", "Status", "Subject", "Sent (IST)",
+                    "Follow-up (IST)", "Replied?", "Reply (IST)", "Delay",
+                    "Reply Type", "What They Wrote", "Note", "My Notes"])
+    contacts_all = c.execute(
+        "SELECT * FROM contacts ORDER BY (sent_at IS NULL), sent_at DESC, company, email"
+    ).fetchall()
+    for r in contacts_all:
+        delay = ""
+        if r["replied"] and r["sent_at"] and r["reply_at"]:
+            delay = _delta(parse_iso(r["sent_at"]), parse_iso(r["reply_at"]))
+        cfill = (green if r["replied"] else
+                 red if r["status"] in ("bounced", "failed") else
+                 orange if r["status"] == "invalid" else
+                 yellow if r["status"] == "uncertain" else None)
+        _at_data_row(
+            [_safe(r["company"]), r["email"], r["first_name"], r["status"], _safe(r["subject"]),
+             _fmt(r["sent_at"]), _fmt(r["followup_at"]), "Yes" if r["replied"] else "No",
+             _fmt(r["reply_at"]), delay, r["reply_type"], _safe(r["reply_snippet"]),
+             _safe(r["note"]), r["my_notes"]],
+            fill=cfill,
+        )
+    if not contacts_all:
+        ws_at.append(["(no contacts loaded yet)"])
+        ws_at.row_dimensions[ws_at.max_row].height = 20
+
+    # =========================================================
+    # SECTION 7: AUDIT LOG (last 2000)
+    # =========================================================
+    _at_blank()
+    _at_section_header("AUDIT LOG")
+    _at_col_header(["Timestamp (IST)", "Action", "Target", "Details", "Action Needed From You"])
+    audit_rows = c.execute(
+        "SELECT ts, action, target, details, user_action FROM audit ORDER BY id DESC LIMIT 2000"
+    ).fetchall()
+    for r in audit_rows:
+        afill = yellow if r["user_action"] else None
+        _at_data_row([_safe(x) for x in (r["ts"], r["action"], r["target"], r["details"], r["user_action"])],
+                     fill=afill)
+    if not audit_rows:
+        ws_at.append(["(no audit entries yet)"])
+        ws_at.row_dimensions[ws_at.max_row].height = 20
+
+    # --- Column widths for All Tracking sheet
+    at_widths = {
+        1: 24,   # Company
+        2: 44,   # Role/Title
+        3: 24,   # Location
+        4: 20,   # Work Mode / short status
+        5: 60,   # Apply Link / Job Link (URL)
+        6: 20,   # Fit / Link Status
+        7: 24,   # ATS Source / Reply Type
+        8: 20,   # Found (IST) / dates
+        9: 14,   # Posted / short status
+        10: 20,  # Fit / Replied?
+        11: 30,  # Compensation / Reply (IST)
+        12: 22,  # Alumni / Delay
+        13: 22,  # Recruiters / Reply Type
+        14: 14,  # Applied? / What They Wrote
+        15: 36,  # Job ID / Note
+    }
+    for col_i, w in at_widths.items():
+        ws_at.column_dimensions[get_column_letter(col_i)].width = w
+
+    # Move All Tracking to position 0 (first sheet)
+    wb.move_sheet("All Tracking", offset=-len(wb.sheetnames) + 1)
 
     tmp = EXCEL_OUT.with_name("_tracker_tmp.xlsx")
     wb.save(tmp)
