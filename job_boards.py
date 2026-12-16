@@ -23,8 +23,6 @@ import common as C
 from common import audit
 
 # ------------------------------------------------------------------ search config
-SITES      = ["linkedin", "indeed", "glassdoor", "naukri"]
-LOCATIONS  = ["India", "Bengaluru", "Hyderabad", "Pune", "Chennai", "Mumbai", "Gurugram", "Noida"]
 HOURS_OLD  = int(C.env("JOB_HOURS_OLD", "24"))       # only jobs posted in last N hours
 RESULTS_PER_SITE = int(C.env("JOB_RESULTS_PER_SITE", "50"))  # per site, per search term
 
@@ -49,9 +47,27 @@ NAUKRI_TERMS = [
 ]
 
 # Delay between search terms (seconds) — avoids LinkedIn 429
-INTER_TERM_DELAY = int(C.env("JOB_INTER_TERM_DELAY", "8"))
+# (LinkedIn gets its own 20s delay in Phase 3; Indeed/Glassdoor use 3s)
 
-# ------------------------------------------------------------------ filters (mirror outreach classify_job)
+# ------------------------------------------------------------------ profile match (based on Revathi's resume)
+# Stack: Java, Python, React, FastAPI, Flask, REST APIs, AWS, CI/CD, LLMs/RAG, SQL, JWT/OAuth
+# NOT a match: iOS, Android, .NET/C#, embedded/IoT, Avionics, PL/SQL, PHP, hardware
+
+# Technologies / roles that match her stack well
+MATCH_RX = re.compile(
+    r"\b(java|python|react|node|javascript|typescript|fastapi|flask|django|spring|"
+    r"full.?stack|backend|back.?end|rest|api|aws|cloud|devops|sre|sql|"
+    r"llm|ai|ml|machine.?learning|gen.?ai|rag|nlp|data\s+engineer|"
+    r"software\s+engineer|software\s+developer|software\s+development\s+engineer|"
+    r"sde|swe|product\s+engineer|platform\s+engineer)\b", re.I)
+
+# Technologies she does NOT have — flag these as lower priority
+MISMATCH_RX = re.compile(
+    r"\b(ios|swift|android|kotlin|\.net|c#|csharp|php|ruby|rails|"
+    r"embedded|firmware|fpga|vhdl|verilog|avionics|plc|scada|"
+    r"pl.?sql|oracle\s+db|cobol|mainframe|sap\s+abap|"
+    r"hardware|mechanical|electrical|civil|manufacturing|vlsi|"
+    r"iot\s+device|device\s+engineer|device\s+engineering)\b", re.I)
 TECH_RX    = re.compile(
     r"\b(software|sde|swe|developer|engineer(ing)?|backend|back.?end|full.?stack|"
     r"front.?end|devops|sre|machine.?learning|ml|ai|member.of.technical.staff|mts)\b", re.I)
@@ -75,6 +91,16 @@ INDIA_KW = {"india", "bengaluru", "bangalore", "hyderabad", "pune", "chennai",
 
 
 def classify(title, location=""):
+    """
+    Returns one of:
+      "Strong fit"        — entry-level AND matches Revathi's stack
+      "Good match"        — entry-level, generic SDE title (apply anyway)
+      "Skills gap"        — requires tech she doesn't have (iOS/Android/.NET etc.)
+      "Internship"        — internship role
+      None                — not relevant (senior / non-tech / outside India)
+
+    Stack: Java, Python, React, FastAPI, Flask, REST, AWS, CI/CD, LLMs/RAG, SQL
+    """
     if not TECH_RX.search(title):
         return None
     if NON_TECH_RX.search(title):
@@ -83,12 +109,22 @@ def classify(title, location=""):
         return None
     loc = (location or "").lower()
     if loc and not any(k in loc for k in INDIA_KW):
-        return None   # not India / remote
+        return None
     if INTERN_RX.search(title) and not re.search(r"graduate|new grad|full.?time", title, re.I):
         return "Internship"
+    # Skills gap — technology she doesn't have
+    if MISMATCH_RX.search(title):
+        return "Skills gap"
+    # Strong entry-level signal + her stack
+    if STRONG_RX.search(title) and MATCH_RX.search(title):
+        return "Strong fit"
+    # Entry-level signal but generic title (SDE, Software Engineer etc.)
     if STRONG_RX.search(title):
-        return "Strong (entry-level)"
-    return "Possible (check experience needed)"
+        return "Good match"
+    # Matches her stack but no explicit fresher signal — still worth seeing
+    if MATCH_RX.search(title):
+        return "Good match"
+    return None   # too vague — skip
 
 
 def salary_ok(row):
@@ -120,8 +156,17 @@ def salary_ok(row):
 
 
 # ------------------------------------------------------------------ dedup against existing DB jobs
-def already_seen(c, job_url):
-    return bool(c.execute("SELECT 1 FROM board_jobs WHERE job_url=?", (job_url,)).fetchone())
+def already_seen(c, job_url, company="", title=""):
+    """True if this job URL OR the same company+title was seen before (catches URL variations)."""
+    if c.execute("SELECT 1 FROM board_jobs WHERE job_url=?", (job_url,)).fetchone():
+        return True
+    if company and title:
+        if c.execute(
+            "SELECT 1 FROM board_jobs WHERE company=? AND title=?",
+            (company, title)
+        ).fetchone():
+            return True
+    return False
 
 
 BOARD_SCHEMA = """
@@ -143,6 +188,7 @@ CREATE TABLE IF NOT EXISTS board_jobs(
   found_at    TEXT,
   notified    INTEGER DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_board_jobs_co_title ON board_jobs(company, title);
 """
 
 
@@ -153,35 +199,40 @@ def ensure_schema(c):
 
 # ------------------------------------------------------------------ email
 def _row_html(j):
-    fit_color = "#2e7d32" if "Strong" in j["fit"] else "#e65100"
+    fit = j["fit"]
+    if fit == "Strong fit":
+        fit_color, bg = "#1b5e20", "#e8f5e9"
+    elif fit == "Good match":
+        fit_color, bg = "#1565c0", "#e3f2fd"
+    elif fit == "Skills gap":
+        fit_color, bg = "#6d4c41", "#fbe9e7"
+    else:  # Internship
+        fit_color, bg = "#6a1b9a", "#f3e5f5"
     sal = ""
-    if j.get("max_salary") and j["max_salary"] == j["max_salary"]:  # not NaN
+    if j.get("max_salary") and j["max_salary"] == j["max_salary"]:
         unit = "LPA" if str(j.get("currency", "")).upper() in ("INR", "") else j.get("currency", "")
         val  = round(j["max_salary"] / 100_000, 1) if str(j.get("currency", "")).upper() in ("INR", "") \
                else round(j["max_salary"], 0)
         sal  = f"<br><small>Up to {val} {unit}/yr</small>"
-    li_search = "https://www.linkedin.com/search/results/people/?keywords=" + quote(
-        f"NIT Durgapur {j['company']}")
-    rec_search = "https://www.linkedin.com/search/results/people/?keywords=" + quote(
-        f"{j['company']} recruiter talent acquisition")
+    li_search  = "https://www.linkedin.com/search/results/people/?keywords=" + quote(f"NIT Durgapur {j['company']}")
+    rec_search = "https://www.linkedin.com/search/results/people/?keywords=" + quote(f"{j['company']} recruiter talent acquisition")
     return f"""
-<tr>
-  <td style='padding:10px;border-bottom:1px solid #eee;vertical-align:top;'>
+<tr style='background:{bg};'>
+  <td style='padding:10px;border-bottom:1px solid #ddd;vertical-align:top;'>
     <strong>{_html.escape(j['company'])}</strong><br>
-    <small style='color:#666;'>{_html.escape(j['site'].title())}</small>
-    {sal}
+    <small style='color:#666;'>{_html.escape(j['site'].title())}</small>{sal}
   </td>
-  <td style='padding:10px;border-bottom:1px solid #eee;vertical-align:top;'>
+  <td style='padding:10px;border-bottom:1px solid #ddd;vertical-align:top;'>
     <strong>{_html.escape(j['title'])}</strong><br>
-    <span style='color:{fit_color};font-size:12px;'>{j['fit']}</span>
+    <span style='color:{fit_color};font-size:12px;font-weight:bold;'>{fit}</span>
   </td>
-  <td style='padding:10px;border-bottom:1px solid #eee;vertical-align:top;'>{_html.escape(j['location'] or '')}</td>
-  <td style='padding:10px;border-bottom:1px solid #eee;vertical-align:top;'>
+  <td style='padding:10px;border-bottom:1px solid #ddd;vertical-align:top;'>{_html.escape(j['location'] or '')}</td>
+  <td style='padding:10px;border-bottom:1px solid #ddd;vertical-align:top;'>
     <a href='{j['job_url']}' style='background:#1565c0;color:#fff;padding:6px 14px;
        border-radius:4px;text-decoration:none;font-weight:bold;font-size:13px;'>APPLY NOW</a><br>
     <small style='color:#888;'>{j['date_posted'] or ''}</small>
   </td>
-  <td style='padding:10px;border-bottom:1px solid #eee;vertical-align:top;font-size:12px;'>
+  <td style='padding:10px;border-bottom:1px solid #ddd;vertical-align:top;font-size:12px;'>
     <a href='{li_search}'>NIT DGP alumni</a><br>
     <a href='{rec_search}'>Recruiters</a>
   </td>
@@ -193,43 +244,60 @@ def send_email(jobs_list, hours_old):
         print("(email skipped: NOTIFY_EMAIL=false or no GMAIL_APP_PASSWORD)")
         return False
 
-    strong  = [j for j in jobs_list if "Strong" in j["fit"]]
-    total   = len(jobs_list)
-    subject = (f"🎯 {total} fresher SDE job(s) posted in last {hours_old}h"
-               + (f" — {len(strong)} Strong fit" if strong else "")
-               + " | LinkedIn/Indeed/Glassdoor/Naukri")
+    strong   = [j for j in jobs_list if j["fit"] == "Strong fit"]
+    good     = [j for j in jobs_list if j["fit"] == "Good match"]
+    gap      = [j for j in jobs_list if j["fit"] == "Skills gap"]
+    intern   = [j for j in jobs_list if j["fit"] == "Internship"]
+    total    = len(jobs_list)
+    subject  = (f"🎯 {len(strong)} Strong + {len(good)} Good match SDE jobs (last {hours_old}h) | Apply now")
 
-    plain = f"{total} fresher SDE jobs posted in last {hours_old} hours.\n\n"
+    plain = f"{total} fresher SDE jobs — {len(strong)} Strong fit, {len(good)} Good match, {len(gap)} Skills gap\n\n"
     for j in jobs_list:
         plain += (f"[{j['fit']}] {j['title']} @ {j['company']} ({j['location']})\n"
-                  f"  Apply: {j['job_url']}\n"
-                  f"  Posted: {j['date_posted']}  Source: {j['site']}\n\n")
+                  f"  Apply: {j['job_url']}\n  Posted: {j['date_posted']}  Source: {j['site']}\n\n")
 
-    rows_html = "".join(_row_html(j) for j in jobs_list)
-    min_lpa   = C.env("MIN_SALARY_LPA", "18")
-    html_body = f"""
-<html><body style='font-family:Arial,sans-serif;max-width:960px;margin:auto;padding:16px;'>
-<h2 style='color:#1565c0;margin-bottom:4px;'>
-  🎯 {total} Fresher SDE Job(s) — Last {hours_old} Hours
-</h2>
-<p style='color:#555;margin-top:4px;'>
-  Sources: LinkedIn · Indeed · Glassdoor · Naukri &nbsp;|&nbsp;
-  Salary filter: ≥{min_lpa} LPA (or not listed) &nbsp;|&nbsp;
-  <strong style='color:#2e7d32;'>Green = Strong fit &nbsp; Orange = Possible</strong>
-</p>
-<table style='width:100%;border-collapse:collapse;'>
+    def section(title_text, items, collapsed=False):
+        if not items:
+            return ""
+        rows = "".join(_row_html(j) for j in items)
+        table = f"""
+<table style='width:100%;border-collapse:collapse;margin-bottom:24px;'>
   <tr style='background:#1565c0;color:#fff;'>
     <th style='padding:10px;text-align:left;'>Company</th>
     <th style='padding:10px;text-align:left;'>Role</th>
     <th style='padding:10px;text-align:left;'>Location</th>
     <th style='padding:10px;text-align:left;'>Apply</th>
     <th style='padding:10px;text-align:left;'>Resources</th>
-  </tr>
-  {rows_html}
-</table>
+  </tr>{rows}
+</table>"""
+        if collapsed:
+            return f"<details><summary style='font-size:16px;font-weight:bold;cursor:pointer;margin:16px 0;'>{title_text} ({len(items)})</summary>{table}</details>"
+        return f"<h3 style='margin:20px 0 8px;'>{title_text} ({len(items)})</h3>{table}"
+
+    min_lpa  = C.env("MIN_SALARY_LPA", "18")
+    html_body = f"""
+<html><body style='font-family:Arial,sans-serif;max-width:960px;margin:auto;padding:16px;'>
+<h2 style='color:#1565c0;margin-bottom:4px;'>🎯 Fresher SDE Jobs — Last {hours_old} Hours</h2>
+<p style='color:#555;margin-top:4px;'>
+  <strong>{len(strong)}</strong> Strong fit &nbsp;·&nbsp;
+  <strong>{len(good)}</strong> Good match &nbsp;·&nbsp;
+  <strong>{len(gap)}</strong> Skills gap &nbsp;·&nbsp;
+  <strong>{len(intern)}</strong> Internship &nbsp;|&nbsp;
+  Sources: LinkedIn · Indeed · Glassdoor · Naukri &nbsp;|&nbsp; Salary ≥{min_lpa} LPA
+</p>
+<p style='background:#fff3cd;padding:10px;border-radius:4px;font-size:13px;'>
+  <strong>Stack match based on your resume:</strong>
+  Java · Python · React · FastAPI · Flask · REST APIs · AWS · CI/CD · LLMs/RAG · SQL
+</p>
+
+{section("🟢 Strong fit — Apply first", strong)}
+{section("🔵 Good match — Apply next", good)}
+{section("🔴 Skills gap (iOS/Android/.NET/Embedded) — Skip unless you want to pivot", gap, collapsed=True)}
+{section("🟣 Internship", intern, collapsed=True)}
+
 <hr style='margin-top:24px;'>
 <p style='font-size:11px;color:#aaa;'>
-  Auto-sent by your job-search script · Run again: <code>python job_boards.py</code>
+  Auto-sent by your job-search script · Run again: <code>python run.py</code>
 </p>
 </body></html>"""
 
@@ -244,7 +312,7 @@ def send_email(jobs_list, hours_old):
                                context=ssl.create_default_context(), timeout=60) as s:
             s.login(C.GMAIL_USER, C.GMAIL_APP_PASSWORD)
             s.send_message(m)
-        print(f"Email sent to {C.GMAIL_USER}")
+        print(f"Email sent to {C.GMAIL_USER}  ({len(strong)} Strong, {len(good)} Good match, {len(gap)} Skills gap)")
         return True
     except Exception as e:
         print(f"Email failed: {e}")
@@ -264,17 +332,18 @@ def run(hours_old=HOURS_OLD, dry_run=False):
     new_jobs = []
     seen_urls = set()
 
-    # --- Phase 1: LinkedIn + Indeed + Glassdoor (together, rate-limit friendly)
-    li_sites = ["linkedin", "indeed", "glassdoor"]
-    print(f"Searching {', '.join(li_sites)} for fresher SDE jobs posted in last {hours_old}h ...")
+    # ----------------------------------------------------------------
+    # Phase 1: Indeed + Glassdoor  (no rate-limit issues, fast)
+    # ----------------------------------------------------------------
+    fast_sites = ["indeed", "glassdoor"]
+    print(f"Searching {', '.join(fast_sites)} for fresher SDE jobs posted in last {hours_old}h ...")
     print(f"Search terms: {len(SEARCH_TERMS)}")
     print()
-
     for i, term in enumerate(SEARCH_TERMS):
         print(f"  [{i+1}/{len(SEARCH_TERMS)}] '{term}' ...")
         try:
             df = scrape_jobs(
-                site_name          = li_sites,
+                site_name          = fast_sites,
                 search_term        = term,
                 location           = "India",
                 results_wanted     = RESULTS_PER_SITE,
@@ -286,16 +355,16 @@ def run(hours_old=HOURS_OLD, dry_run=False):
         except Exception as e:
             print(f"    scrape failed: {e}")
             df = None
-
         matched = _process_df(df, seen_urls, new_jobs, c, dry_run)
         print(f"    {len(df) if df is not None else 0} raw → {matched} new matches")
-
         if i < len(SEARCH_TERMS) - 1:
-            time.sleep(INTER_TERM_DELAY)
+            time.sleep(3)
 
-    # --- Phase 2: Naukri separately (different search terms, no location needed)
+    # ----------------------------------------------------------------
+    # Phase 2: Naukri (India-specific, separate API)
+    # ----------------------------------------------------------------
     print()
-    print(f"Searching Naukri (India) ...")
+    print("Searching Naukri (India) ...")
     for i, term in enumerate(NAUKRI_TERMS):
         print(f"  [{i+1}/{len(NAUKRI_TERMS)}] '{term}' ...")
         try:
@@ -312,14 +381,51 @@ def run(hours_old=HOURS_OLD, dry_run=False):
         except Exception as e:
             print(f"    naukri scrape failed: {e}")
             df = None
-
         matched = _process_df(df, seen_urls, new_jobs, c, dry_run)
         print(f"    {len(df) if df is not None else 0} raw → {matched} new matches")
-
         if i < len(NAUKRI_TERMS) - 1:
             time.sleep(4)
 
-    # Deduplicate by URL across all search terms
+    # ----------------------------------------------------------------
+    # Phase 3: LinkedIn — one term at a time with a long pause
+    # LinkedIn rate-limits aggressively; 20s between calls avoids most 429s
+    # ----------------------------------------------------------------
+    print()
+    print("Searching LinkedIn (slow — pausing between calls to avoid rate-limit) ...")
+    # Use only 3 of the most targeted terms for LinkedIn to keep it short
+    li_terms = [
+        "SDE 1 2026 passout india",
+        "software engineer entry level 2026",
+        "associate software engineer 2026",
+    ]
+    for i, term in enumerate(li_terms):
+        print(f"  [{i+1}/{len(li_terms)}] '{term}' ...")
+        try:
+            df = scrape_jobs(
+                site_name          = ["linkedin"],
+                search_term        = term,
+                location           = "India",
+                results_wanted     = RESULTS_PER_SITE,
+                hours_old          = hours_old,
+                verbose            = 0,
+                description_format = "plain",
+            )
+        except Exception as e:
+            print(f"    linkedin scrape failed: {e}")
+            df = None
+        matched = _process_df(df, seen_urls, new_jobs, c, dry_run)
+        raw = len(df) if df is not None else 0
+        if raw == 0 and df is not None:
+            print(f"    blocked (429) — skipping remaining LinkedIn terms")
+            break
+        print(f"    {raw} raw → {matched} new matches")
+        if i < len(li_terms) - 1:
+            print(f"    (waiting 20s before next LinkedIn call ...)")
+            time.sleep(20)
+
+    # ----------------------------------------------------------------
+    # Deduplicate, sort, save, email
+    # ----------------------------------------------------------------
     seen = set()
     deduped = []
     for j in new_jobs:
@@ -327,8 +433,10 @@ def run(hours_old=HOURS_OLD, dry_run=False):
             seen.add(j["job_url"])
             deduped.append(j)
 
-    # Sort: Strong first, then by company name
-    deduped.sort(key=lambda j: (0 if "Strong" in j["fit"] else 1, j["company"].lower()))
+    deduped.sort(key=lambda j: (
+        {"Strong fit": 0, "Good match": 1, "Internship": 2, "Skills gap": 3}.get(j["fit"], 4),
+        j["company"].lower()
+    ))
 
     print()
     print(f"Total new matches (deduped): {len(deduped)}")
@@ -343,7 +451,6 @@ def run(hours_old=HOURS_OLD, dry_run=False):
         print("\n(dry-run: nothing saved or emailed)")
         return 0
 
-    # Save to DB
     saved = 0
     for j in deduped:
         try:
@@ -365,13 +472,13 @@ def run(hours_old=HOURS_OLD, dry_run=False):
 
     if deduped:
         audit("BOARD_JOBS_FOUND", "",
-              f"{len(deduped)} fresher SDE jobs from LinkedIn/Indeed/Glassdoor/Naukri (last {hours_old}h)",
+              f"{len(deduped)} fresher SDE jobs from Indeed/Glassdoor/Naukri/LinkedIn (last {hours_old}h)",
               f"Check email {C.GMAIL_USER} for apply links")
         send_email(deduped, hours_old)
     else:
-        print("No new jobs matching your profile found in this window.")
+        print("No new jobs matching your profile in this window.")
         audit("BOARD_JOBS_SCAN", "",
-              f"Searched {len(SEARCH_TERMS)+len(NAUKRI_TERMS)} terms across all boards, 0 new matches")
+              f"Searched across all boards (last {hours_old}h), 0 new matches")
 
     return 0
 
@@ -392,7 +499,7 @@ def _process_df(df, seen_urls, new_jobs, c, dry_run):
             continue
         if not salary_ok(row):
             continue
-        if not dry_run and already_seen(c, url):
+        if not dry_run and already_seen(c, url, str(row.get("company") or ""), title):
             seen_urls.add(url)
             continue
         seen_urls.add(url)

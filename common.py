@@ -58,13 +58,12 @@ PER_COMPANY_DAILY = int(env("PER_COMPANY_DAILY", "5"))
 GAP_MIN = int(env("GAP_MIN", "60"))
 GAP_MAX = int(env("GAP_MAX", "120"))
 NOTIFY_EMAIL = env("NOTIFY_EMAIL", "true").lower() == "true"
-# Mon-Fri, IST
-WINDOWS = [(dt.time(10, 30), dt.time(12, 30)), (dt.time(14, 0), dt.time(16, 0))]
 
-DB_PATH = BASE / "tracker.db"
-AUDIT_CSV = BASE / "audit_log.csv"
-EXCEL_OUT = BASE / "Job_Outreach_Tracker.xlsx"
+DB_PATH    = BASE / "tracker.db"
+AUDIT_CSV  = BASE / "Output" / "audit_log.csv"   # kept for legacy; primary record is tracker.db
+EXCEL_OUT  = BASE / "Output" / "Job_Outreach_Tracker.xlsx"
 TRACKER_PREFIX = "Job_Outreach_Tracker"
+DBS_DIR    = BASE / "DBs"       # source contact Excel files live here
 
 
 # ------------------------------------------------------------------ time
@@ -78,59 +77,6 @@ def iso(t=None):
 
 def parse_iso(s):
     return dt.datetime.fromisoformat(s)
-
-
-def in_window(t=None):
-    t = t or now()
-    if t.weekday() >= 5:
-        return False
-    return any(s <= t.time() < e for s, e in WINDOWS)
-
-
-def next_window_start(t=None):
-    t = t or now()
-    for off in range(8):
-        d = t + dt.timedelta(days=off)
-        if d.weekday() >= 5:
-            continue
-        for s, _ in WINDOWS:
-            st = d.replace(hour=s.hour, minute=s.minute, second=0, microsecond=0)
-            if st > t:
-                return st
-    return None
-
-
-# ------------------------------------------------------------------ run lock
-class Busy(Exception):
-    pass
-
-
-class RunLock:
-    """Stops two runs of the same job from overlapping (would risk duplicates)."""
-
-    def __init__(self, name):
-        self.path = BASE / f"{name}.lock"
-
-    def __enter__(self):
-        for _ in range(2):
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
-                return self
-            except FileExistsError:
-                if time.time() - self.path.stat().st_mtime >= 6 * 3600:
-                    self.path.unlink()  # stale lock from a crashed run
-                    continue
-                raise Busy(f"Another '{self.path.stem}' run is in progress "
-                           f"(delete {self.path.name} only if you are sure it is not).")
-        raise Busy("Could not acquire lock")
-
-    def __exit__(self, *exc):
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
 
 
 # ------------------------------------------------------------------ database
@@ -310,11 +256,12 @@ def _canonicalize(out):
 
 
 def load_contacts():
-    """Scan every .xlsx in the folder (except our tracker) for email addresses."""
+    """Scan every .xlsx in the DBs/ folder for email addresses."""
     from openpyxl import load_workbook
     import zipfile
     out = {}
-    for f in sorted(BASE.glob("*.xlsx")):
+    scan_dir = DBS_DIR if DBS_DIR.exists() else BASE
+    for f in sorted(scan_dir.glob("*.xlsx")):
         if f.name.startswith(("~$", TRACKER_PREFIX)):
             continue
         # Skip corrupted / non-xlsx files that have an .xlsx extension
@@ -398,6 +345,23 @@ def pull_manual_edits():
                     val = row[hdr.index(col)]
                     c.execute(f"UPDATE {table} SET {field}=? WHERE {keycol}=?", (val, key))
     c.commit()
+
+    # Sync Watchlist sheet -> Output/watchlist.csv
+    WATCHLIST = BASE / "Output" / "watchlist.csv"
+    if "Watchlist" in wb.sheetnames:
+        ws_wl = wb["Watchlist"]
+        hdr = [x.value for x in ws_wl[1]]
+        if hdr and "company" in [str(h).lower() for h in hdr if h]:
+            with open(WATCHLIST, "w", newline="", encoding="utf-8") as f:
+                import csv as _csv
+                w = _csv.writer(f)
+                w.writerow(["company", "ats", "slug"])
+                for row in ws_wl.iter_rows(min_row=2, values_only=True):
+                    co = str(row[0]).strip() if row[0] else ""
+                    ats = str(row[1]).strip() if len(row) > 1 and row[1] else ""
+                    slug = str(row[2]).strip() if len(row) > 2 and row[2] else ""
+                    if co and not co.startswith("#") and ats and slug:
+                        w.writerow([co, ats, slug])
 
 
 def _delta(a, b):
@@ -701,6 +665,25 @@ def build_excel():
     ws.freeze_panes = "B2"
     ws.auto_filter.ref = ws.dimensions
     widths(ws, [24, 44, 24, 18, 60, 18, 18, 20, 12, 20, 18, 22, 22, 14, 36])
+
+    # ---------------- Watchlist (companies to track on job boards)
+    import csv as _csv
+    WATCHLIST = BASE / "Output" / "watchlist.csv"
+    ws = wb.create_sheet("Watchlist")
+    ws.append(["company", "ats", "slug"])
+    style_header(ws)
+    ws.append(["# Example: Razorpay,greenhouse,razorpaysoftwareprivatelimited", "", ""])
+    ws.cell(ws.max_row, 1).font = Font(italic=True, color="808080")
+    if WATCHLIST.exists():
+        with open(WATCHLIST, newline="", encoding="utf-8-sig") as f:
+            for row in _csv.DictReader(f):
+                co = (row.get("company") or "").strip()
+                ats = (row.get("ats") or "").strip()
+                slug = (row.get("slug") or "").strip()
+                if co and not co.startswith("#") and ats and slug:
+                    ws.append([co, ats, slug])
+    wrap_all(ws)
+    widths(ws, [30, 16, 50])
 
     # ---------------- Audit log
     ws = wb.create_sheet("Audit Log")

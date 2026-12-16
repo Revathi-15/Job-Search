@@ -21,7 +21,7 @@ import common as C
 from common import audit
 
 CACHE = C.BASE / "ats_cache.json"
-WATCHLIST = C.BASE / "watchlist.csv"  # optional: company,ats,slug
+WATCHLIST = C.BASE / "Output" / "watchlist.csv"  # optional: company,ats,slug
 HEADERS = {"User-Agent": "Mozilla/5.0 (personal job-watch script)"}
 JOBSUIT_URL = "https://dashboard.jobsuit.ai/joblist"  # open this to log applied jobs manually
 

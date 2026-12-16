@@ -9,9 +9,6 @@ import argparse
 import sys
 import traceback
 
-import common as C
-from common import audit
-
 
 def main():
     p = argparse.ArgumentParser(description="Send outreach emails + search for fresher SDE jobs")
