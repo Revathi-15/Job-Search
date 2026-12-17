@@ -48,10 +48,20 @@ P_CTA    = ("I'm actively looking for Entry-level SDE / Backend / AI Engineer ro
 P_ATTACH = "Please find my resume attached for your reference.\n\n[[LI]] | [[GH]]"
 SIGN     = f"Thank you,\n{C.SENDER_NAME}\n{C.PHONE}"
 
-F_1   = ("Just wanted to follow up on my earlier email about SDE openings at {company}.")
-F_2   = ("Happy to hop on a quick call if that's easier, or let me know if there's a better way to apply.")
-F_3   = "Thank you for your time!"
-SIGN_F = f"{C.SENDER_NAME}\n{C.PHONE} | {C.GMAIL_USER}"
+F1_1  = ("Following up on my note below about Entry-level SDE / Backend / AI Engineer roles at {company}. "
+         "Since I last wrote, I have been shortlisted for interviews at a couple of other companies and "
+         "wanted to keep {company} as my first preference if there is a suitable opening.")
+F1_2  = "Happy to share anything that helps you decide."
+F1_S  = f"{C.SENDER_NAME}\n{C.PHONE} | {C.GMAIL_USER}"
+
+F2_1  = ("I know your inbox is full. If you are not the right person for SDE / Backend / AI Engineer roles, "
+         "could you point me to who is? I will take it from there.")
+F2_S  = f"{C.SENDER_NAME}\n{C.PHONE} | {C.GMAIL_USER}"
+
+F3_1  = ("Last note from me on this. I have also applied on the careers page at {company}. "
+         "If a relevant opening comes up, I would be glad to be considered.")
+F3_2  = "Thank you for your time."
+F3_S  = f"{C.SENDER_NAME}\n{C.PHONE}"
 
 # Follow-up for positive replies — asking for next steps
 NS_1  = ("Thank you for getting back to me!")
@@ -60,12 +70,17 @@ NS_3  = "Looking forward to it!"
 SIGN_NS = f"{C.SENDER_NAME}\n{C.PHONE} | {C.GMAIL_USER}"
 
 
-def render(company, name, followup=False, next_steps=False):
+def render(company, name, followup=False, followup_num=1, next_steps=False):
     greet = f"Hi {name}," if name else "Hi there,"
     if next_steps:
         paras = [greet, NS_1, NS_2.format(company=company), NS_3, SIGN_NS]
     elif followup:
-        paras = [greet, F_1.format(company=company), F_2, F_3, SIGN_F]
+        if followup_num == 1:
+            paras = [greet, F1_1.format(company=company), F1_2, F1_S]
+        elif followup_num == 2:
+            paras = [greet, F2_1, F2_S]
+        else:
+            paras = [greet, F3_1.format(company=company), F3_2, F3_S]
     else:
         # Build body paragraphs; skip empty strings (P_THANKS is "")
         paras = [p for p in [greet, P_INTRO, P_EXP, P_CTA.format(company=company),
@@ -133,27 +148,47 @@ def classify_error(e):
 
 
 # ------------------------------------------------------------------ follow-up
+def _followup_num(r):
+    """Return which follow-up number to send (1, 2, or 3) based on days since sent_at."""
+    if not r["sent_at"]:
+        return 1
+    days = (C.now() - C.parse_iso(r["sent_at"])).days
+    # Already sent followup1 (followup_at set, followup2_at not set)
+    fu1_sent = r["followup_at"] is not None
+    fu2_sent = r["note"] and "followup2_sent" in r["note"]
+    fu3_sent = r["note"] and "followup3_sent" in r["note"]
+    if fu3_sent:
+        return None   # all 3 done
+    if fu2_sent and days >= 15:
+        return 3
+    if fu1_sent and not fu2_sent and days >= 10:
+        return 2
+    if not fu1_sent and days >= 5:
+        return 1
+    return None
+
+
 def cmd_followup(a):
     c = C.db()
     if not a.dry_run:
         try:
-            do_replies(c, force=True)   # never follow up on someone who already replied
+            do_replies(c, force=True)
         except Exception as e:
-            audit("FOLLOWUP_ABORTED", "", f"Could not check replies first ({e})",
-                  "Fix IMAP access and retry")
+            audit("FOLLOWUP_ABORTED", "", f"Could not check replies first ({e})")
             return 1
 
-    cutoff = (C.now() - dt.timedelta(days=a.min_days)).isoformat(timespec="seconds")
-
-    # --- Case 1: no reply yet, no follow-up sent yet, sent before cutoff
-    no_reply_rows = c.execute(
-        "SELECT * FROM contacts WHERE status='sent' AND replied=0 "
-        "AND followup_at IS NULL AND followup_message_id IS NULL "
-        "AND sent_at <= ? ORDER BY sent_at", (cutoff,)
+    # Contacts eligible for any of the 3 follow-up stages (no reply, not bounced)
+    candidates = c.execute(
+        "SELECT * FROM contacts WHERE status='sent' AND replied=0 ORDER BY sent_at"
     ).fetchall()
 
-    # --- Case 2: replied positively but we haven't sent a next-steps mail yet
-    # We track this with a new note value: 'next_steps_sent'
+    no_reply_rows = []
+    for r in candidates:
+        num = _followup_num(r)
+        if num:
+            no_reply_rows.append((r, num))
+
+    # Positive replies needing next-steps email
     pos_rows = c.execute(
         "SELECT * FROM contacts WHERE replied=1 "
         "AND reply_type='Positive - action needed' "
@@ -163,65 +198,77 @@ def cmd_followup(a):
 
     if a.dry_run:
         print(f"DRY RUN")
-        print(f"  No-reply follow-ups eligible ({a.min_days}+ days, no reply): {len(no_reply_rows)}")
-        print(f"  Positive-reply next-steps to send: {len(pos_rows)}")
-        for r in (no_reply_rows[:2] + pos_rows[:2]):
-            is_pos = r in pos_rows
-            plain, _ = render(r["company"], r["first_name"], followup=not is_pos, next_steps=is_pos)
-            subj = ("Re: next steps - " if is_pos else "Re: ") + (r["subject"] or SUBJECT)
-            print(f"\n{'='*70}\nTO: {r['email']}\nSUBJECT: {subj}\n\n{plain}")
+        stage_counts = {1: 0, 2: 0, 3: 0}
+        for _, num in no_reply_rows:
+            stage_counts[num] += 1
+        print(f"  Follow-up 1 (day 5)  eligible: {stage_counts[1]}")
+        print(f"  Follow-up 2 (day 10) eligible: {stage_counts[2]}")
+        print(f"  Follow-up 3 (day 15) eligible: {stage_counts[3]}")
+        print(f"  Positive-reply next-steps:      {len(pos_rows)}")
+        for r, num in no_reply_rows[:2]:
+            plain, _ = render(r["company"], r["first_name"], followup=True, followup_num=num)
+            print(f"\n{'='*70}\nTO: {r['email']}  [FU#{num}]\nSUBJECT: Re: {r['subject'] or SUBJECT}\n\n{plain}")
         return 0
 
     total = len(no_reply_rows) + len(pos_rows)
     if total == 0:
-        audit("NOTHING_TO_SEND", "", f"No follow-ups due (need {a.min_days}+ days since first mail, no pending positive replies)")
         print("Nothing to follow up on right now.")
         return 0
 
-    audit("FOLLOWUP_START", "", f"{len(no_reply_rows)} no-reply follow-ups + {len(pos_rows)} positive next-steps")
+    audit("FOLLOWUP_START", "", f"{len(no_reply_rows)} follow-ups ({len(pos_rows)} next-steps)")
     import random
     mailer = Mailer()
     sent = 0
-    all_rows = list(pos_rows) + list(no_reply_rows)   # positive replies first (higher priority)
+    all_work = [(r, None) for r in pos_rows] + no_reply_rows  # positive first
 
-    for idx, r in enumerate(all_rows):
-        is_pos = r in pos_rows
-        plain, h = render(r["company"], r["first_name"], followup=not is_pos, next_steps=is_pos)
-        subj = ("Re: next steps - " if is_pos else "Re: ") + (r["subject"] or SUBJECT)
+    for idx, (r, fu_num) in enumerate(all_work):
+        is_pos = fu_num is None
+        plain, h = render(r["company"], r["first_name"],
+                          followup=not is_pos, followup_num=fu_num or 1,
+                          next_steps=is_pos)
+        subj = "Re: " + (r["subject"] or SUBJECT)
         msg, mid = build_msg(r["email"], subj, plain, h,
                              reply_to=r["message_id"], attach=False)
-
-        if is_pos:
-            c.execute("UPDATE contacts SET followup_message_id=? WHERE email=?", (mid, r["email"]))
-        else:
-            c.execute("UPDATE contacts SET followup_message_id=? WHERE email=?", (mid, r["email"]))
+        c.execute("UPDATE contacts SET followup_message_id=? WHERE email=?", (mid, r["email"]))
         c.commit()
 
         try:
             mailer.send(msg)
             stamp = C.iso()
+            existing_note = r["note"] or ""
             if is_pos:
-                existing_note = r["note"] or ""
+                new_note = (existing_note + " | next_steps_sent").strip(" |")
                 c.execute("UPDATE contacts SET followup_at=?, note=? WHERE email=?",
-                          (stamp, (existing_note + " | next_steps_sent").strip(" |"), r["email"]))
+                          (stamp, new_note, r["email"]))
                 audit("NEXTSTEPS_SENT", r["email"], f"{r['company']}: {subj}")
-            else:
+                label = "NEXT-STEPS"
+            elif fu_num == 1:
                 c.execute("UPDATE contacts SET followup_at=? WHERE email=?", (stamp, r["email"]))
-                audit("FOLLOWUP_SENT", r["email"], f"{r['company']}: {subj}")
+                audit("FOLLOWUP_SENT", r["email"], f"{r['company']}: FU#1")
+                label = "FOLLOW-UP #1"
+            elif fu_num == 2:
+                new_note = (existing_note + " | followup2_sent").strip(" |")
+                c.execute("UPDATE contacts SET note=? WHERE email=?", (new_note, r["email"]))
+                audit("FOLLOWUP_SENT", r["email"], f"{r['company']}: FU#2")
+                label = "FOLLOW-UP #2"
+            else:
+                new_note = (existing_note + " | followup3_sent").strip(" |")
+                c.execute("UPDATE contacts SET note=? WHERE email=?", (new_note, r["email"]))
+                audit("FOLLOWUP_SENT", r["email"], f"{r['company']}: FU#3")
+                label = "FOLLOW-UP #3"
             c.commit()
-            label = "NEXT-STEPS" if is_pos else "FOLLOW-UP"
             print(f"[{sent+1}/{total}] {label} -> {r['email']}  ({r['company']})  {stamp}")
             sent += 1
-            if idx < len(all_rows) - 1:
+            if idx < len(all_work) - 1:
                 time.sleep(random.randint(20, 30))
         except Exception as e:
             _, _, text = classify_error(e)
             c.execute("UPDATE contacts SET note=? WHERE email=?",
-                      (("Follow-up failed: " + text), r["email"]))
+                      ((r["note"] or "") + " | followup_failed: " + text, r["email"]))
             c.commit()
             audit("FAILED", r["email"], f"{r['company']}: {text}")
 
-    audit("FOLLOWUP_SUMMARY", "", f"{sent} sent ({len(pos_rows)} next-steps + {len(no_reply_rows)} follow-ups), {total-sent} failed")
+    audit("FOLLOWUP_SUMMARY", "", f"{sent} sent, {total - sent} failed")
     return 0
 
 
